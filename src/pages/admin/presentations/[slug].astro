@@ -8,6 +8,14 @@ import {
 	VISITOR_PASSWORD_REQUIREMENTS_SUMMARY,
 } from '@/lib/presentation-password';
 import { deleteAllUnderContentPrefix } from '@/lib/presentation-r2';
+import {
+	clearCommentsAsAdmin,
+	deleteCommentAsAdmin,
+	hasReservedCommentsR2Conflict,
+	loadAdminCommentsState,
+	normalizeCommentUuid,
+} from '@/lib/comments';
+import { formatCommentsAsMarkdown } from '@/lib/comments-markdown';
 import { normalizeContentRelativePath, isValidPresentationObjectKey } from '@/lib/r2-path';
 import { validatePublicUsername, isAllowedSlugParam } from '@/lib/slug-username';
 import { loadBrandingConfig } from '@/lib/branding';
@@ -34,6 +42,8 @@ import {
 	Copy,
 	CalendarClock,
 	ClockAlert,
+	MessageSquare,
+	CheckCircle2,
 } from 'lucide-astro';
 import ExpirationPicker from '@/components/ExpirationPicker.astro';
 import {
@@ -59,6 +69,7 @@ let usernameFormError = '';
 let renameFormError = '';
 let deleteFormError = '';
 let expirationFormError = '';
+let commentsFormError = '';
 
 if (!isAllowedSlugParam(slug)) {
 	return Astro.redirect('/admin');
@@ -168,7 +179,7 @@ if (Astro.request.method === 'POST') {
 			typeof folderRaw === 'string' ? normalizeContentRelativePath(folderRaw) : null;
 		if (!folder) {
 			folderFormError =
-				'Use a path like assets or images/icons. No empty segments, .., or absolute paths.';
+				'Use a path like assets or images/icons. No empty segments, .., absolute paths, or reserved __comments.';
 		} else {
 			const markerKey = `content/${slug}/${folder}/`;
 			await bucket.put(markerKey, new Uint8Array(0));
@@ -229,10 +240,10 @@ if (Astro.request.method === 'POST') {
 			renameFormError = 'Folders cannot be renamed from this table.';
 		} else if (newPath === null || newPath.length === 0) {
 			renameFormError =
-				'Enter a valid destination path (e.g. slides/deck.html). No .. or empty segments.';
+				'Enter a valid destination path (e.g. slides/deck.html). No .., empty segments, or reserved __comments.';
 		} else {
 			const fromSuffix = fromKey.slice(expectedPrefix.length);
-			const fromNorm = normalizeContentRelativePath(fromSuffix);
+			const fromNorm = normalizeContentRelativePath(fromSuffix, { allowReserved: true });
 			if (fromNorm === null || fromNorm !== fromSuffix) {
 				renameFormError = 'Invalid source path.';
 			} else {
@@ -285,6 +296,100 @@ if (Astro.request.method === 'POST') {
         }
         return Astro.redirect('/admin');
     }
+
+	if (action === 'toggle-comments') {
+		const desiredEnabled = formData.get('comments_enabled') === '1';
+		const commentsSchemaMigrated = Object.prototype.hasOwnProperty.call(pres, 'comments_enabled');
+		if (!commentsSchemaMigrated) {
+			commentsFormError =
+				'Comments require the latest database migration before they can be enabled.';
+		} else if (desiredEnabled) {
+			const hasConflict = await hasReservedCommentsR2Conflict(bucket, presentationSlug);
+			if (hasConflict) {
+				commentsFormError =
+					'Cannot enable comments because this presentation already has files under the reserved __comments path in storage. Delete or rename those files first.';
+			} else {
+				await db
+					.prepare('UPDATE presentations SET comments_enabled = 1 WHERE slug = ?')
+					.bind(slug)
+					.run();
+				return Astro.redirect(`/admin/presentations/${slug}`);
+			}
+		} else {
+			await db
+				.prepare('UPDATE presentations SET comments_enabled = 0 WHERE slug = ?')
+				.bind(slug)
+				.run();
+			return Astro.redirect(`/admin/presentations/${slug}`);
+		}
+	}
+
+	if (action === 'delete-comment') {
+		const commentIdRaw = formData.get('comment_id');
+		const commentId = normalizeCommentUuid(commentIdRaw);
+		if (!commentId) {
+			commentsFormError = 'Invalid comment ID.';
+		} else {
+			try {
+				await deleteCommentAsAdmin(db, presentationSlug, commentId);
+				return Astro.redirect(`/admin/presentations/${slug}`);
+			} catch {
+				commentsFormError = 'Could not delete the comment. Check that database migrations are applied.';
+			}
+		}
+	}
+
+	if (action === 'clear-comments') {
+		try {
+			await clearCommentsAsAdmin(db, presentationSlug);
+			return Astro.redirect(`/admin/presentations/${slug}`);
+		} catch {
+			commentsFormError = 'Could not clear comments. Check that database migrations are applied.';
+		}
+	}
+}
+
+const commentsState = await loadAdminCommentsState(db, presentationSlug);
+const commentsCount = commentsState.comments.length;
+const openCommentsCount = commentsState.comments.filter((c) => c.resolvedAt === null).length;
+const resolvedCommentsCount = commentsCount - openCommentsCount;
+const markdownExport = formatCommentsAsMarkdown({
+	presentationName: displayName,
+	slug: presentationSlug,
+	comments: commentsState.comments,
+});
+
+function formatCommentTimestamp(epochMs: number): string {
+	try {
+		return (
+			new Date(epochMs).toLocaleString('en-US', {
+				month: 'short',
+				day: 'numeric',
+				year: 'numeric',
+				hour: 'numeric',
+				minute: '2-digit',
+				timeZone: 'UTC',
+			}) + ' UTC'
+		);
+	} catch {
+		return '';
+	}
+}
+
+function formatCommentLocation(c: {
+	pagePath: string;
+	slideIndex: number | null;
+	slideTitle: string | null;
+}): string {
+	const parts = [c.pagePath];
+	if (c.slideIndex !== null && c.slideTitle) {
+		parts.push(`Slide ${c.slideIndex + 1} — ${c.slideTitle}`);
+	} else if (c.slideIndex !== null) {
+		parts.push(`Slide ${c.slideIndex + 1}`);
+	} else if (c.slideTitle) {
+		parts.push(c.slideTitle);
+	}
+	return parts.join(' · ');
 }
 
 // List files from R2
@@ -363,7 +468,12 @@ const files = objects.objects
 						<CardDescription>Configure access for this presentation</CardDescription>
 					</CardHeader>
 					<CardContent class="space-y-6">
-						<form method="POST" class="space-y-4 pb-6">
+						<form
+							method="POST"
+							id="protectionSettingsForm"
+							data-confirm-public-comments={usernameStr && commentsCount > 0 ? 'true' : 'false'}
+							class="space-y-4 pb-6"
+						>
 							<input type="hidden" name="action" value="update-protection" />
 							<div class="group space-y-2">
 								<p class="hidden text-xs text-slate-500 group-focus-within:block">
@@ -388,6 +498,12 @@ const files = objects.objects
 							{!usernameStr && (
 								<Alert variant="info" class="text-xs bg-green-50 border-green-200 text-green-800">
 									<Globe class="w-3 h-3 mr-2" /> This presentation is currently <strong>public</strong>.
+								</Alert>
+							)}
+							{usernameStr && commentsCount > 0 && (
+								<Alert variant="warning" class="text-xs bg-amber-50 border-amber-200 text-amber-900">
+									This presentation has <strong>{commentsCount} {commentsCount === 1 ? 'comment' : 'comments'}</strong>.
+									Clearing the username will make the deck and its existing comments visible to anyone with the link.
 								</Alert>
 							)}
 							<Button type="submit" class="w-full">Save username</Button>
@@ -739,6 +855,214 @@ const files = objects.objects
 					</div>
 				</Card>
 
+				<!-- Shared Comments -->
+				<Card id="shared-comments-card">
+					<CardHeader>
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<CardTitle class="inline-flex min-w-0 flex-row flex-nowrap items-center gap-2 text-lg">
+								<MessageSquare class="w-5 h-5 shrink-0" aria-hidden="true" />
+								<span class="min-w-0 leading-snug">Shared Comments</span>
+							</CardTitle>
+							{commentsState.migrated && (
+								<span
+									class={
+										commentsState.commentsEnabled
+											? 'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-900 text-white'
+											: 'inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200'
+									}
+								>
+									{commentsState.commentsEnabled ? 'Enabled' : 'Off'}
+								</span>
+							)}
+						</div>
+						<CardDescription>
+							Allow reviewers to enter their name, drop numbered pins, and share notes on this presentation.
+						</CardDescription>
+					</CardHeader>
+					<CardContent class="space-y-4">
+						{!commentsState.migrated ? (
+							<Alert variant="warning" class="text-sm bg-amber-50 border-amber-200 text-amber-900">
+								Shared comments require the <code class="font-mono">0004_shared_comments.sql</code> database migration before they can be enabled.
+							</Alert>
+						) : (
+							<>
+								<div class="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:flex-row sm:items-center sm:justify-between">
+									<div class="space-y-1 min-w-0">
+										<p class="text-sm font-medium text-slate-900">
+											{commentsState.commentsEnabled
+												? 'Shared comments are enabled for this presentation.'
+												: 'Shared comments are currently off.'}
+										</p>
+										<p class="text-xs text-slate-600">
+											Decks that already include their own feedback bar will show two bars if enabled.
+										</p>
+									</div>
+									<form method="POST" class="shrink-0">
+										<input type="hidden" name="action" value="toggle-comments" />
+										<input
+											type="hidden"
+											name="comments_enabled"
+											value={commentsState.commentsEnabled ? '0' : '1'}
+										/>
+										<Button
+											type="submit"
+											variant={commentsState.commentsEnabled ? 'outline' : 'default'}
+											size="sm"
+											class="w-full sm:w-auto"
+										>
+											{commentsState.commentsEnabled ? 'Turn comments off' : 'Enable comments'}
+										</Button>
+									</form>
+								</div>
+
+								{commentsFormError && (
+									<Alert variant="error" class="text-sm bg-red-50 border-red-200 text-red-800">
+										{commentsFormError}
+									</Alert>
+								)}
+
+								{!usernameStr && (
+									<Alert variant="warning" class="text-xs bg-amber-50 border-amber-200 text-amber-900">
+										<strong>Public deck warning:</strong>{' '}
+										{commentsState.commentsEnabled
+											? 'This deck is public — anyone with the link can read and post comments.'
+											: 'This deck is public — if you enable comments, anyone with the link will be able to read and post comments.'}
+									</Alert>
+								)}
+
+								<div class="flex flex-col gap-3 border-t border-slate-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
+									<div class="text-sm text-slate-700">
+										<span class="font-semibold text-slate-900">
+											{commentsCount} {commentsCount === 1 ? 'comment' : 'comments'}
+										</span>
+										{commentsCount > 0 && (
+											<span class="text-xs text-slate-500 ml-2">
+												({openCommentsCount} open, {resolvedCommentsCount} resolved)
+											</span>
+										)}
+									</div>
+									<div class="flex flex-wrap items-center gap-2">
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											id="copyCommentsMarkdownBtn"
+											disabled={commentsCount === 0}
+										>
+											<Copy class="w-4 h-4 mr-1.5" />
+											<span id="copyCommentsMarkdownLabel">Copy as Markdown</span>
+										</Button>
+										{commentsCount > 0 && (
+											<form
+												method="POST"
+												onsubmit="return confirm('Clear all comments for this presentation? This cannot be undone.')"
+											>
+												<input type="hidden" name="action" value="clear-comments" />
+												<Button
+													type="submit"
+													variant="outline"
+													size="sm"
+													class="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-800"
+												>
+													<Trash2 class="w-4 h-4 mr-1.5" /> Clear all comments
+												</Button>
+											</form>
+										)}
+									</div>
+								</div>
+
+								<div id="comments-markdown-fallback" class="hidden space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+									<p class="text-xs text-slate-700">
+										Clipboard access was unavailable. Select and copy the Markdown below:
+									</p>
+									<textarea
+										readonly
+										id="comments-markdown-source"
+										aria-label="Reviewer comments Markdown export"
+										rows={6}
+										class="w-full rounded-md border border-slate-300 bg-white p-2 font-mono text-xs text-slate-800"
+									>{markdownExport}</textarea>
+								</div>
+
+								{commentsCount === 0 ? (
+									<div class="rounded-lg border border-dashed border-slate-200 py-8 text-center text-sm text-slate-500">
+										No reviewer comments yet.
+									</div>
+								) : (
+									<ol class="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden">
+										{commentsState.comments.map((comment) => (
+											<li key={comment.id} class="p-4 space-y-2">
+												<div class="flex items-start justify-between gap-3">
+													<div class="flex flex-wrap items-center gap-2 min-w-0">
+														<span class="inline-flex shrink-0 items-center px-2 py-0.5 rounded-md text-xs font-mono font-semibold bg-slate-900 text-white">
+															#{comment.commentNumber}
+														</span>
+														<span class="min-w-0 text-sm font-semibold text-slate-900 [overflow-wrap:anywhere]">
+															{comment.authorName}
+														</span>
+														{comment.resolvedAt !== null ? (
+															<span class="inline-flex max-w-full min-w-0 items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800 [overflow-wrap:anywhere]">
+																<CheckCircle2 class="w-3 h-3 shrink-0" aria-hidden="true" />
+																<span class="min-w-0 [overflow-wrap:anywhere]">
+																	Resolved{comment.resolvedBy ? ` by ${comment.resolvedBy}` : ''}
+																</span>
+															</span>
+														) : (
+															<span class="inline-flex shrink-0 items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">
+																Open
+															</span>
+														)}
+													</div>
+													<form
+														method="POST"
+														onsubmit="return confirm('Delete this comment? This cannot be undone.')"
+														class="shrink-0"
+													>
+														<input type="hidden" name="action" value="delete-comment" />
+														<input type="hidden" name="comment_id" value={comment.id} />
+														<Button
+															variant="ghost"
+															size="icon-sm"
+															type="submit"
+															class="text-red-600 hover:bg-red-50 hover:text-red-800 h-8 w-8"
+															aria-label={`Delete comment #${comment.commentNumber}`}
+														>
+															<Trash2 class="w-4 h-4" />
+														</Button>
+													</form>
+												</div>
+
+												<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+													<span class="min-w-0 font-mono [overflow-wrap:anywhere]">{formatCommentLocation(comment)}</span>
+													<time
+														datetime={new Date(comment.createdAt).toISOString()}
+														data-comment-ts={String(comment.createdAt)}
+													>
+														{formatCommentTimestamp(comment.createdAt)}
+													</time>
+													{comment.editedAt !== null && (
+														<span class="italic text-slate-400">(edited)</span>
+													)}
+												</div>
+
+												{comment.quote && (
+													<p class="border-l-2 border-slate-300 pl-2.5 text-xs italic text-slate-600 [overflow-wrap:anywhere]">
+														“{comment.quote}”
+													</p>
+												)}
+
+												<p class="text-sm text-slate-800 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
+													{comment.body}
+												</p>
+											</li>
+										))}
+									</ol>
+								)}
+							</>
+						)}
+					</CardContent>
+				</Card>
+
 				<Card>
 					<CardHeader>
 						<CardTitle class="inline-flex w-full min-w-0 flex-row flex-nowrap items-center gap-2 text-lg">
@@ -815,7 +1139,7 @@ const files = objects.objects
         document.getElementById('browseFilesBtn')?.addEventListener('click', () => fileInput?.click());
         document.getElementById('browseFolderBtn')?.addEventListener('click', () => folderInput?.click());
 
-        /** @returns {'' | null} empty string if unset; null if invalid */
+        /** @returns {string | null} empty string if unset; null if invalid */
         function readDestinationPrefix() {
             const raw = uploadDestination?.value ?? '';
             const t = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -824,6 +1148,7 @@ const files = objects.objects
             for (const seg of segments) {
                 if (seg === '.' || seg === '..' || seg.includes('\0')) return null;
             }
+            if (segments[0] === '__comments') return null;
             return segments.join('/');
         }
 
@@ -832,6 +1157,7 @@ const files = objects.objects
             const t = String(raw).trim().replace(/\\/g, '/').replace(/^\/+/, '');
             if (!t || t.includes('\0')) return null;
             const segments = t.split('/').filter(Boolean);
+            if (segments.length === 0) return null;
             for (const seg of segments) {
                 if (seg === '.' || seg === '..') return null;
             }
@@ -842,8 +1168,9 @@ const files = objects.objects
         function combineUploadPath(destPrefix, relative) {
             const rel = normalizeRelativePath(relative);
             if (rel === null) return null;
-            if (!destPrefix) return rel;
-            return `${destPrefix}/${rel}`;
+            const combined = destPrefix ? `${destPrefix}/${rel}` : rel;
+            if (combined.split('/')[0] === '__comments') return null;
+            return combined;
         }
 
         /** @param {string} path @param {string} originalName */
@@ -893,17 +1220,19 @@ const files = objects.objects
             if (!files || files.length === 0) return;
             const destPrefix = readDestinationPrefix();
             if (destPrefix === null) {
-                alert('Invalid upload folder path. Use segments like assets or images/icons (no ..).');
+                alert('Invalid upload folder path. Use segments like assets or images/icons (no .. or reserved top-level __comments).');
                 return;
             }
             uploadStatus?.classList.remove('hidden');
             let totalProcessed = 0;
             const totalFiles = files.length;
+            const skippedPaths = [];
 
             for (const file of files) {
                 if (file.name.endsWith('.zip')) {
                     progressText.innerText = `Extracting ${file.name}...`;
-                    await handleZip(file, destPrefix);
+                    const skippedFromZip = await handleZip(file, destPrefix);
+                    skippedPaths.push(...skippedFromZip);
                 } else {
                     progressText.innerText = `Uploading ${file.name}...`;
                     const rel =
@@ -912,7 +1241,7 @@ const files = objects.objects
                             : file.name;
                     let path = combineUploadPath(destPrefix, rel);
                     if (path === null) {
-                        alert(`Skipped unsafe path: ${rel}`);
+                        skippedPaths.push(rel);
                         totalProcessed++;
                         progressBar.style.width = `${(totalProcessed / totalFiles) * 100}%`;
                         continue;
@@ -924,7 +1253,15 @@ const files = objects.objects
                 progressBar.style.width = `${(totalProcessed / totalFiles) * 100}%`;
             }
 
-            progressText.innerText = 'All files processed. Reloading...';
+            if (skippedPaths.length > 0) {
+                progressText.innerText = `Processed with ${skippedPaths.length} skipped path(s). Reloading...`;
+                alert(
+                    `Skipped ${skippedPaths.length} unsafe or reserved path(s) (.. or top-level __comments):\n` +
+                        skippedPaths.join('\n')
+                );
+            } else {
+                progressText.innerText = 'All files processed. Reloading...';
+            }
             setTimeout(() => window.location.reload(), 1000);
         }
 
@@ -974,17 +1311,22 @@ const files = objects.objects
                 .map(([path]) => zipPathSegments(path));
             const stripWrapper = shouldStripZipWrapperFolder(file.name, pathsToUpload);
 
+            const skipped = [];
             for (const [path, zipEntry] of entries) {
                 if (zipEntry.dir) continue;
                 if (shouldSkipZipUploadPath(path)) continue;
                 const segs = zipPathSegments(path);
                 const relPath = stripWrapper ? segs.slice(1).join('/') : segs.join('/');
                 const finalPath = combineUploadPath(destPrefix, relPath);
-                if (finalPath === null) continue;
+                if (finalPath === null) {
+                    skipped.push(relPath || path);
+                    continue;
+                }
                 const blob = await zipEntry.async('blob');
                 progressText.innerText = stripWrapper ? `Extracting ${relPath}...` : `Extracting ${path}...`;
                 await uploadFile(blob, finalPath);
             }
+            return skipped;
         }
 
         async function uploadFile(blob, path) {
@@ -1119,5 +1461,74 @@ const files = objects.objects
 			enhanceDetailExpirationDates();
 		}
 		document.addEventListener('astro:page-load', enhanceDetailExpirationDates);
+
+		document.getElementById('protectionSettingsForm')?.addEventListener('submit', (e) => {
+			const form = e.currentTarget;
+			if (!(form instanceof HTMLFormElement)) return;
+			if (form.dataset.confirmPublicComments !== 'true') return;
+			const usernameInput = document.getElementById('username');
+			if (usernameInput instanceof HTMLInputElement && usernameInput.value.trim() === '') {
+				const ok = window.confirm(
+					'This presentation has existing comments. Clearing the username will make the presentation and all of its existing comments visible to anyone with the link. Continue?'
+				);
+				if (!ok) {
+					e.preventDefault();
+				}
+			}
+		});
+
+		document.querySelectorAll('time[data-comment-ts]').forEach((el) => {
+			if (!(el instanceof HTMLTimeElement)) return;
+			const rawTs = Number(el.getAttribute('data-comment-ts'));
+			if (!Number.isFinite(rawTs)) return;
+			try {
+				el.textContent = new Date(rawTs).toLocaleString(undefined, {
+					month: 'short',
+					day: 'numeric',
+					year: 'numeric',
+					hour: 'numeric',
+					minute: '2-digit',
+				});
+			} catch {
+				// Keep UTC fallback text when formatting fails.
+			}
+		});
+
+		document.getElementById('copyCommentsMarkdownBtn')?.addEventListener('click', async () => {
+			const source = document.getElementById('comments-markdown-source');
+			if (!(source instanceof HTMLTextAreaElement)) return;
+			const markdown = source.value;
+			const label = document.getElementById('copyCommentsMarkdownLabel');
+			const fallbackWrap = document.getElementById('comments-markdown-fallback');
+
+			const showCopied = () => {
+				if (label) {
+					label.textContent = 'Copied Markdown';
+					window.setTimeout(() => {
+						label.textContent = 'Copy as Markdown';
+					}, 2000);
+				}
+			};
+
+			try {
+				await navigator.clipboard.writeText(markdown);
+				fallbackWrap?.classList.add('hidden');
+				showCopied();
+			} catch {
+				fallbackWrap?.classList.remove('hidden');
+				source.focus();
+				source.select();
+				let copied = false;
+				try {
+					copied = document.execCommand('copy');
+				} catch {
+					copied = false;
+				}
+				if (copied) {
+					fallbackWrap?.classList.add('hidden');
+					showCopied();
+				}
+			}
+		});
 	</script>
 </Layout>

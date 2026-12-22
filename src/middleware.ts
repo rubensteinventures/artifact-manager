@@ -6,6 +6,7 @@ import {
 	isBlockedCrossSiteMutation,
 } from '@/lib/admin-auth';
 import { applyViewerSecurityHeaders, handleContentRequest } from '@/lib/content-viewer';
+import { handleCommentsRequest, parseCommentsRoute } from '@/lib/comments-handler';
 import { handleBrandingAssetRequest } from '@/lib/branding';
 
 /**
@@ -27,6 +28,15 @@ export const onRequest = defineMiddleware(async (context, next) => {
 	}
 
 	if (pathname === '/content' || pathname.startsWith('/content/')) {
+		const commentsRoute = parseCommentsRoute(pathname);
+		if (commentsRoute.isCommentsPath) {
+			const response = await handleCommentsRequest(
+				context.request,
+				env as unknown as { DB: D1Database },
+				{ route: commentsRoute }
+			);
+			return applyViewerSecurityHeaders(response);
+		}
 		const response = await handleContentRequest(
 			context.request,
 			env as unknown as { DB: D1Database; BUCKET: R2Bucket } & Record<string, unknown>

@@ -2,13 +2,14 @@
 import { env } from 'cloudflare:workers';
 import { validatePresentationSlug } from '@/lib/slug-username';
 import { loadBrandingConfig } from '@/lib/branding';
+import { loadAdminCommentCounts } from '@/lib/comments';
 import Layout from '@/layouts/AdminLayout.astro';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/starwind/card/index.ts';
 import { Button } from '@/components/starwind/button/index.ts';
 import { Input } from '@/components/starwind/input/index.ts';
 import { Alert } from '@/components/starwind/alert/index.ts';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/starwind/table/index.ts';
-import { Plus, Settings, ExternalLink, ClockAlert } from 'lucide-astro';
+import { Plus, Settings, ExternalLink, ClockAlert, MessageSquare } from 'lucide-astro';
 import ExpirationPicker from '@/components/ExpirationPicker.astro';
 import {
 	DEFAULT_EXPIRATION_PRESETS,
@@ -85,8 +86,19 @@ if (Astro.request.method === 'POST') {
 }
 
 const presentations = await db.prepare("SELECT * FROM presentations ORDER BY COALESCE(uploaded_at, '') DESC, name ASC").all();
+const commentCounts = await loadAdminCommentCounts(db);
+const presentationRows = (presentations.results as any[]).map((p) => {
+	const commentsEnabled = Number(p.comments_enabled ?? 0) === 1;
+	const commentCount = commentCounts.get(String(p.slug)) ?? 0;
+	return {
+		...p,
+		commentsEnabled,
+		commentCount,
+		showCommentsBadge: commentsEnabled || commentCount > 0,
+	};
+});
 const nowDate = new Date();
-const expiredCount = presentations.results.filter((p: any) =>
+const expiredCount = presentationRows.filter((p: any) =>
 	isPresentationExpired(typeof p.expires_at === 'string' ? p.expires_at : null, nowDate)
 ).length;
 
@@ -234,7 +246,7 @@ function formatDate(isoString: string | null | undefined): string {
 					</TableRow>
 				</TableHeader>
 				<TableBody>
-					{presentations.results.map((p: any) => {
+					{presentationRows.map((p: any) => {
 						const expiresAt = typeof p.expires_at === 'string' && p.expires_at.trim().length > 0 ? p.expires_at.trim() : null;
 						const expired = isPresentationExpired(expiresAt, nowDate);
 						return (
@@ -279,19 +291,41 @@ function formatDate(isoString: string | null | undefined): string {
 									)}
 								</TableCell>
 								<TableCell>
-									{p.username && p.password ? (
-										<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
-											Protected
-										</span>
-									) : p.username ? (
-										<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-900 border border-yellow-200">
-											Needs password
-										</span>
-									) : (
-										<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
-											Public
-										</span>
-									)}
+									<div class="flex flex-wrap items-center gap-1.5">
+										{p.username && p.password ? (
+											<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
+												Protected
+											</span>
+										) : p.username ? (
+											<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-900 border border-yellow-200">
+												Needs password
+											</span>
+										) : (
+											<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
+												Public
+											</span>
+										)}
+										{p.showCommentsBadge && (
+											<span
+												class={
+													p.commentsEnabled
+														? 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-900 text-white'
+														: 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200'
+												}
+												title={
+													p.commentsEnabled
+														? 'Shared comments enabled'
+														: 'Shared comments currently off'
+												}
+											>
+												<MessageSquare class="w-3 h-3 shrink-0" aria-hidden="true" />
+												<span>
+													{p.commentCount}
+													{!p.commentsEnabled ? ' (off)' : ''}
+												</span>
+											</span>
+										)}
+									</div>
 								</TableCell>
 								<TableCell class="text-right flex justify-end gap-2 pr-0">
 									<a href={`/admin/presentations/${p.slug}`}>
@@ -317,7 +351,7 @@ function formatDate(isoString: string | null | undefined): string {
 							</TableRow>
 						);
 					})}
-					{presentations.results.length === 0 && (
+					{presentationRows.length === 0 && (
 						<TableRow>
 							<TableCell colspan={6} class="text-center py-8 text-slate-500">
 								No presentations found. Create your first one above!

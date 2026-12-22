@@ -3,15 +3,16 @@ import { loadNoIndex, runWithNoIndex, withAssetIndexing, withNoIndex } from './l
 
 export default {
 	async fetch(request, env, context) {
-		// Preserve the asset lookup's method and validators without consuming an upload body.
-		const assetRequest = new Request(request.url, { method: request.method, headers: request.headers });
-		const [noIndex, asset] = await Promise.all([
-			loadNoIndex(env.DB),
-			env.ASSETS
-				? env.ASSETS.fetch(assetRequest)
-				: Promise.resolve(new Response(null, { status: 404 })),
-		]);
-		if (asset.status !== 404) {
+		// Static assets only serve GET/HEAD; skipping ASSETS.fetch for mutations avoids 405s and extra subrequests.
+		const isAssetMethod = request.method === 'GET' || request.method === 'HEAD';
+		const assetPromise =
+			isAssetMethod && env.ASSETS
+				? env.ASSETS.fetch(
+						new Request(request.url, { method: request.method, headers: request.headers })
+					)
+				: Promise.resolve(null);
+		const [noIndex, asset] = await Promise.all([loadNoIndex(env.DB), assetPromise]);
+		if (asset && asset.status !== 404) {
 			return withAssetIndexing(asset, noIndex);
 		}
 		const response = await runWithNoIndex(noIndex, () => handle(request, env, context));

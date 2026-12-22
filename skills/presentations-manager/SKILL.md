@@ -68,6 +68,7 @@ Same as POST except **omit `slug`** (the slug is **only** in the URL path), **`a
 ## Files array rules
 
 - Paths are relative to `content/{slug}/` (e.g. `index.html`, `assets/logo.png`). Leading `/` characters are stripped during normalization, and backslashes are normalized to `/`.
+- No `..`, no absolute paths, and no reserved top-level `__comments` path segment (`__comments` or `__comments/...`); invalid paths return `400`.
 - Path traversal segments (`.` or `..`), NUL bytes, empty paths, duplicate normalized paths in the same request, and full object keys (`content/{slug}/{path}`) exceeding **1,024 UTF-8 bytes** return `400`.
 - `data` is standard base64 for the raw file bytes. Empty string is allowed for a zero-byte object.
 - Optional `contentType` (string) is passed through to R2.

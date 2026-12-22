@@ -12,8 +12,13 @@ https://github.com/user-attachments/assets/bbbdb2e4-90fa-4151-86cf-0d7c2fad3535
 
 - **Public & Protected Presentation Viewer (`/content/{slug}/*`)**:
   - Streams HTML presentations and static assets directly from R2 (`content/{slug}/index.html` at the slug root).
-  - Supports public access or per-presentation HTTP Basic Authentication verified against PBKDF2-SHA256 password hashes stored in Cloudflare D1.
+  - Supports public access or per-presentation HTTP Basic Authentication verified against PBKDF2-SHA256 password hashes stored in Cloudflare D1 (with a per-slug Basic Auth realm).
   - Sends `X-Frame-Options: SAMEORIGIN` so presentations can embed same-origin iframes and assets.
+- **Shared Reviewer Comments (`/content/{slug}/__comments` & `/comments-bar.js`)**:
+  - Optional per-presentation review layer (disabled by default; toggled in `/admin/presentations/{slug}`).
+  - When enabled, the Worker appends `<script defer charset="utf-8" src="{origin}/comments-bar.js" ...>` to top-level UTF-8 `text/html` documents via a byte-safe `TransformStream` without modifying comments-off decks, expired decks, binary assets, downloads, or iframes.
+  - Reviewers enter their name (remembered in `localStorage`), drop numbered slide-aware pins, resolve/reopen notes, and edit/delete their own notes. Comments follow the deck's public, password-protected, and expiration settings (using a scoped `HttpOnly; SameSite=Strict` HMAC cookie derived from the deck's stored credentials as a fallback for nested protected pages).
+  - Admins can review comments, copy them as quoted Markdown, delete individual comments, or clear all comments for a presentation.
 - **Admin Dashboard (`/admin`)**:
   - Create, search, sort, rename, and delete presentations.
   - Configure visitor access controls (public mode, visitor username, and strong visitor password or one-click corporate passphrase generator).
@@ -33,7 +38,9 @@ https://github.com/user-attachments/assets/bbbdb2e4-90fa-4151-86cf-0d7c2fad3535
 |------|------|---------|
 | `/` | Public | White-labeled landing page |
 | `/branding/logo` & `/branding/favicon` | Public | Serves custom uploaded brand logo and favicon from R2 (`_branding/*`) |
-| `/content/{slug}` & `/content/{slug}/*` | Public or Visitor Basic Auth | Serves presentation files from R2 under `content/{slug}/` |
+| `/content/{slug}` & `/content/{slug}/*` | Public or Visitor Basic Auth | Serves presentation files from R2 under `content/{slug}/` (`/content/{slug}` redirects to `/content/{slug}/`) |
+| `/content/{slug}/__comments` & `/content/{slug}/__comments/{id}` | Public or Visitor Auth (Basic Auth or scoped HMAC cookie) | Reserved Shared Comments JSON API (`GET`, `POST`, `PATCH`, `DELETE`) when enabled for the deck |
+| `/comments-bar.js` | Public (static asset) | Shadow DOM reviewer comment bar and slide pin overlay script appended to enabled HTML decks |
 | `/admin` | Admin Session | Presentation dashboard (create, search, sort) |
 | `/admin/setup` | Public (First-Run Only) | One-time initial administrator + branding/logo/favicon setup wizard when `admins` has `0` rows (permanently locks once an admin is configured) |
 | `/admin/settings` | Admin Session | Update project branding, logo, favicon, and search visibility |
@@ -267,8 +274,19 @@ curl -sS -X POST "$ORIGIN/admin/api/v1/skill/presentations" \
 
 For full Skill API details and the bundled upload helper script, see [skills/presentations-manager/SKILL.md](skills/presentations-manager/SKILL.md) and [docs/skill-api-runbook.md](docs/skill-api-runbook.md).
 
+## Shared Comments Notes
+
+- **Reserved path segment (`__comments`):** Top-level paths starting with `__comments` (e.g., `__comments` or `__comments/data.json`) are reserved for the comments API and rejected in Admin uploads, folder creation, file renames, and the Skill API. Admin will refuse to enable comments on a deck that already has R2 objects under `content/{slug}/__comments`.
+- **Deck HTML encoding & CSP:** The comment bar script is appended only to top-level `GET` `200` `text/html` documents with UTF-8 or US-ASCII encoding, no `Content-Disposition: attachment`, and no non-`identity` `Content-Encoding`. If a deck defines a custom `<meta http-equiv="Content-Security-Policy">`, ensure it allows same-origin scripts (`script-src 'self'`), inline styles (`style-src 'unsafe-inline'` for the Shadow DOM bar stylesheet), and same-origin `fetch` (`connect-src 'self'` for `/content/{slug}/__comments`).
+- **Expiration & access enforcement:** Comments inherit each presentation's public/password protection and expiration date. Expired presentations return `410` HTML on `/content/{slug}/*` and `410` JSON with `Cache-Control: private, no-store` on `/content/{slug}/__comments*`.
+- **Changing access to public:** Switching a protected presentation with existing comments to public access (in Admin or via Skill API `access.mode: "public"`) makes both the deck and its existing comments readable to anyone with the link.
+- **Database migrations:** Apply `migrations/0004_shared_comments.sql` before enabling Shared Comments. Existing decks stay comments-off by default, and unmigrated databases safely keep deck viewing working with comments disabled.
+
 ## Running Tests
 
 ```bash
 npm test
+npm run test:browser
 ```
+
+`npm run test:browser` requires `playwright` to be installed locally (or set `PLAYWRIGHT_PATH` to a local Playwright entry module).

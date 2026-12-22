@@ -1,12 +1,24 @@
 const ALLOWED_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-/** Safe relative path for R2 keys under a fixed prefix (no .., no absolute). */
-export function normalizeContentRelativePath(raw: string): string | null {
+export const RESERVED_COMMENTS_SEGMENT = '__comments';
+
+/**
+ * Safe relative path for R2 keys under a fixed prefix (no .., no absolute,
+ * and by default rejects the reserved top-level `__comments` segment).
+ */
+export function normalizeContentRelativePath(
+	raw: string,
+	options?: { allowReserved?: boolean }
+): string | null {
 	const t = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
 	if (!t || t.includes('\0')) return null;
 	const segments = t.split('/').filter(Boolean);
+	if (segments.length === 0) return null;
 	for (const seg of segments) {
 		if (seg === '.' || seg === '..') return null;
+	}
+	if (!options?.allowReserved && segments[0] === RESERVED_COMMENTS_SEGMENT) {
+		return null;
 	}
 	return segments.join('/');
 }
@@ -14,6 +26,7 @@ export function normalizeContentRelativePath(raw: string): string | null {
 /**
  * Validates that an R2 object key belongs strictly under `content/{slug}/`
  * as either a normalized file key or a normalized folder marker (`.../`) and is not the root prefix itself.
+ * Allows pre-existing reserved `__comments` keys so administrators can delete or rename them away.
  */
 export function isValidPresentationObjectKey(slug: string, key: string): boolean {
 	if (!slug || !ALLOWED_SLUG_RE.test(slug)) return false;
@@ -25,9 +38,9 @@ export function isValidPresentationObjectKey(slug: string, key: string): boolean
 	if (suffix.endsWith('/')) {
 		const folderPath = suffix.slice(0, -1);
 		if (!folderPath || folderPath.endsWith('/')) return false;
-		const norm = normalizeContentRelativePath(folderPath);
+		const norm = normalizeContentRelativePath(folderPath, { allowReserved: true });
 		return norm !== null && norm === folderPath;
 	}
-	const norm = normalizeContentRelativePath(suffix);
+	const norm = normalizeContentRelativePath(suffix, { allowReserved: true });
 	return norm !== null && norm === suffix;
 }
